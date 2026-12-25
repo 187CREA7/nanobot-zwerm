@@ -24,6 +24,7 @@ import * as THREE from 'three';
 import { ARButton } from 'three/addons/webxr/ARButton.js';
 
 const STAP = 2; // 1 = vrij spelen, 2 = ook schild, 3 = ook figuren, 4 = ook brug
+const VER = 0.5; // hoeveel meter de robotjes voorbij je hand zweven
 const N = 500; // aantal robotjes. Hapert het? Zet dit lager, bijvoorbeeld 300.
 
 const scene = new THREE.Scene();
@@ -238,6 +239,11 @@ function layout() {
   newBridge();
 }
 
+// Een plek verder weg, in het verlengde van je kijkrichting naar je hand
+function beyond(h, out) {
+  out.copy(h.palm).sub(head); out.y *= 0.2;
+  return out.normalize().multiplyScalar(VER).add(h.palm);
+}
 function update(dt, time) {
   const seen = hands.filter(h => h.seen), open = seen.filter(h => !h.fist);
   buttons.forEach((b, i) => {
@@ -253,18 +259,18 @@ function update(dt, time) {
     for (let i = 0; i < N; i++) {
       const h = seen.length ? seen[i % seen.length] : null;
       goal[i].copy(BALL[i]).multiplyScalar(h ? (h.fist ? 0.07 : 0.12 + rand[i] * 0.14) : 0.35);
-      if (h) goal[i].add(h.palm).addScaledVector(h.n, h.fist ? 0 : 0.16); else goal[i].add(v.set(0, headY - 0.1, -1.1));
+      if (h) goal[i].add(beyond(h, w)); else goal[i].add(v.set(0, headY - 0.1, -1.1));
     }
     a = 'De zwerm volgt je handen'; b = 'Vuist = klein, open hand = wolk';
   }
   if (mode === 1) {
-    const shields = open.map(h => ({ c: h.palm.clone().addScaledVector(h.n, 0.12), n: h.n }));
+    const shields = open.map(h => ({ c: beyond(h, V()), n: h.n }));
     for (let i = 0; i < N; i++) {
       if (!seen.length) { goal[i].copy(BALL[i]).multiplyScalar(0.2).add(v.set(0, headY - 0.1, -0.9)); continue; }
       const h = seen[i % seen.length];
-      if (h.fist) { goal[i].copy(BALL[i]).multiplyScalar(0.07).add(h.palm); continue; }
+      if (h.fist) { goal[i].copy(BALL[i]).multiplyScalar(0.07).add(beyond(h, w)); continue; }
       q.setFromUnitVectors(FWD, h.n);
-      goal[i].copy(DISC[i]).multiplyScalar(0.3).applyQuaternion(q).add(h.palm).addScaledVector(h.n, 0.12);
+      goal[i].copy(DISC[i]).multiplyScalar(0.3).applyQuaternion(q).add(beyond(h, w));
     }
     updateMeteors(dt, shields);
     a = `Gestopt: ${saved}   Gemist: ${missed}`; b = open.length ? 'Hou je hand tussen jou en de meteoor' : 'Doe je hand open voor een schild';
