@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nanobot zwerm</title>
+<style>
+body{margin:0;background:#04060e;color:#dff;font:18px/1.5 sans-serif;padding:32px 20px 110px;max-width:640px;margin:auto}
+h1{color:#4ff}canvas{position:fixed;inset:0;display:none}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<h1>Nanobot zwerm</h1>
+<p>500 robotjes in je eigen kamer, bestuurd met je blote handen. Open deze pagina op je Quest en druk op START AR.</p>
+<p><b>Stap 1.</b> Leg je controllers neer en zet handtracking aan. Tik met je wijsvinger op een knop:</p>
+<ul>
+<li><b>VRIJ</b>: de zwerm volgt je handen. Vuist = klein balletje, open hand = grote wolk.</li>
+<li><b>SCHILD</b>: steek je open hand omhoog, met je handpalm van je af, en stop de meteoren.</li>
+</ul>
+<p>Je handgegevens blijven in je bril en worden niet bewaard. Maak je ruimte vrij en stop bij duizeligheid.</p>
+<script type="module">
+import * as THREE from 'three';
+import { ARButton } from 'three/addons/webxr/ARButton.js';
+
+const STAP = 2; // 1 = vrij spelen, 2 = ook schild, 3 = ook figuren, 4 = ook brug
+const N = 500; // aantal robotjes. Hapert het? Zet dit lager, bijvoorbeeld 300.
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.01, 30);
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+// ARButton meet anders vanaf je hoofd. Wij willen vanaf de vloer meten.
+const setSpace = renderer.xr.setReferenceSpaceType.bind(renderer.xr);
+renderer.xr.setReferenceSpaceType = () => setSpace('local-floor');
+document.body.append(renderer.domElement,
+  ARButton.createButton(renderer, { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking'] }));
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 3));
+
+const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+const v = V(), w = V(), side = V(), up = V(), UP = V(0, 1, 0), FWD = V(0, 0, 1);
+const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), q0 = new THREE.Quaternion(), one = V(1, 1, 1), sc = V(), col = new THREE.Color();
+const rnd = (a, b) => a + Math.random() * (b - a);
+
+/* ---------- Tekst, knoppen en geluid ---------- */
+function board(width, h, px) {
+  const c = document.createElement('canvas'); c.width = px; c.height = Math.round(px * h / width);
+  const map = new THREE.CanvasTexture(c); map.colorSpace = THREE.SRGBColorSpace;
+  const o = new THREE.Mesh(new THREE.PlaneGeometry(width, h), new THREE.MeshBasicMaterial({ map, transparent: true }));
+  let old; scene.add(o);
+  o.say = (lines, bg, fg = '#dff') => {
+    const key = lines + bg + fg; if (key === old) return; old = key;
+    const g = c.getContext('2d'), lh = c.height / lines.length;
+    g.clearRect(0, 0, c.width, c.height); g.fillStyle = bg; g.beginPath(); g.roundRect(0, 0, c.width, c.height, 24); g.fill();
+    g.fillStyle = fg; g.textAlign = 'center'; g.textBaseline = 'middle';
+    lines.forEach((t, i) => { g.font = `bold ${Math.floor(lh * 0.6)}px sans-serif`; g.fillText(t, c.width / 2, lh * (i + 0.5), c.width - 30); });
+    map.needsUpdate = true;
+  };
+  return o;
+}
+const panel = board(1.5, 0.36, 1024);
+const MODES = ['VRIJ', 'SCHILD', 'FIGUUR', 'BRUG'];
+const buttons = MODES.slice(0, STAP).map(label => ({ label, mesh: board(0.15, 0.08, 256), hold: 0, wait: false }));
+
+let audio;
+function beep(f, d = 0.12) {
+  if (!audio) return;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.frequency.value = f; g.gain.setValueAtTime(0.1, audio.currentTime); g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + d);
+  o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + d);
+}
+
+/* ---------- Figuren: elk robotje krijgt een vaste plek ---------- */
+const ball = i => { const y = 1 - 2 * (i + 0.5) / N, r = Math.sqrt(1 - y * y), a = i * 2.39996; return V(Math.cos(a) * r, y, Math.sin(a) * r); };
+const disc = i => { const r = Math.sqrt((i + 0.5) / N), a = i * 2.39996; return V(Math.cos(a) * r, Math.sin(a) * r, 0); };
+const box = (x, y, z, sx, sy, sz) => V(x + rnd(-sx, sx), y + rnd(-sy, sy), z + rnd(-sz, sz));
+const FIGURES = [
+  ['BOL', ball],
+  ['RING', i => { const a = i / N * Math.PI * 2, b = i * 2.39996; return V(Math.cos(a) * (0.85 + 0.15 * Math.cos(b)), Math.sin(a) * (0.85 + 0.15 * Math.cos(b)), 0.15 * Math.sin(b)); }],
+  ['DNA', i => {
+    if (i % 5 === 4) { // de sporten van de ladder
+      const k = Math.floor(i / 5) % 12, y = (k + 0.5) / 12 * 2.4 - 1.2, a = y * 3.6, t = rnd(-0.45, 0.45);
+      return V(Math.cos(a) * t, y, Math.sin(a) * t);
+    }
+    const y = i / N * 2.4 - 1.2, a = y * 3.6 + (i % 2) * Math.PI; return V(Math.cos(a) * 0.45, y, Math.sin(a) * 0.45);
+  }],
+  ['ROBOT', i => {
+    const t = i / N;
+    if (t < 0.2) return box(0, 0.82, 0, 0.25, 0.2, 0.18);           // hoofd
+    if (t < 0.24) return V(0, rnd(1.02, 1.25), 0);                  // antenne
+    if (t < 0.6) return box(0, 0.15, 0, 0.38, 0.38, 0.2);           // romp
+    const s = i % 2 ? 1 : -1;
+    return t < 0.8 ? box(s * 0.56, 0.2, 0, 0.08, 0.36, 0.08) : box(s * 0.2, -0.65, 0, 0.1, 0.36, 0.1); // armen en benen
+  }]
+].map(([name, f]) => ({ name, pts: Array.from({ length: N }, (_, i) => f(i)) }));
+const BALL = FIGURES[0].pts, DISC = Array.from({ length: N }, (_, i) => disc(i));
+
+/* ---------- De zwerm ---------- */
+const bots = new THREE.InstancedMesh(new THREE.ConeGeometry(0.009, 0.026, 4), new THREE.MeshLambertMaterial(), N);
+bots.frustumCulled = false; scene.add(bots);
+const pos = Array.from({ length: N }, () => V(rnd(-1, 1), rnd(0.5, 2), rnd(-2, -0.7)));
+const vel = pos.map(() => V()), goal = pos.map(p => p.clone()), rand = pos.map(() => Math.random());
+for (let i = 0; i < N; i++) bots.setColorAt(i, col.set(0x22e6ff));
+const COLORS = [0x22e6ff, 0x33ff99, 0xffb020, 0xc77dff].map(c => new THREE.Color(c)), WHITE = new THREE.Color(0xffffff);
+
+function moveBots(dt, time) {
+  const stiff = mode === 0 ? 14 : 45, damp = mode === 0 ? 3.5 : 9;
+  for (let i = 0; i < N; i++) {
+    const p = pos[i], s = vel[i], k = stiff * (0.6 + rand[i] * 0.8), a = time * (1 + rand[i]) + i, wob = mode === 0 ? 0.03 : 0.006;
+    v.copy(goal[i]); v.x += Math.sin(a) * wob; v.y += Math.cos(a * 1.3) * wob; v.z += Math.sin(a * 0.7) * wob;
+    s.addScaledVector(v.sub(p), k * dt).multiplyScalar(Math.exp(-damp * dt)).clampLength(0, 6);
+    p.addScaledVector(s, dt);
+    const speed = s.length();
+    if (speed > 0.05) q.setFromUnitVectors(UP, w.copy(s).divideScalar(speed)); else q.identity();
+    bots.setMatrixAt(i, m4.compose(p, q, one));
+    bots.setColorAt(i, col.copy(COLORS[mode]).lerp(WHITE, Math.min(0.7, speed * 0.3)));
+  }
+  bots.instanceMatrix.needsUpdate = bots.instanceColor.needsUpdate = true;
+}
+function blast(at, power) { // robotjes schrikken van een inslag
+  for (let i = 0; i < N; i++) { v.copy(pos[i]).sub(at); const d = v.length(); if (d < 0.35) vel[i].addScaledVector(v, power / (d + 0.05)); }
+}
+
+/* ---------- Handen ---------- */
+const TIPS = [4, 9, 14, 19, 24];
+const hands = [0, 1].map(k => ({ k, seen: false, fist: false, p: Array.from({ length: 25 }, () => V()), palm: V(), n: V(0, 0, -1) }));
+const joints = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.006, 1), new THREE.MeshBasicMaterial({ color: 0xbbeeff }), 50);
+joints.frustumCulled = false; scene.add(joints);
+let controllers = false;
+function readHands(frame) {
+  hands.forEach(h => h.seen = false); controllers = false;
+  const space = renderer.xr.getReferenceSpace();
+  for (const src of frame.session.inputSources) {
+    if (!src.hand) { controllers ||= src.targetRayMode === 'tracked-pointer'; continue; }
+    const h = hands[src.handedness === 'left' ? 0 : 1]; let i = 0, ok = true;
+    for (const joint of src.hand.values()) {
+      const pose = frame.getJointPose(joint, space);
+      if (!pose) { ok = false; break; }
+      h.p[i++].copy(pose.transform.position);
+    }
+    h.seen = ok && i === 25; if (!h.seen) continue;
+    const p = h.p, size = p[0].distanceTo(p[11]) || 1;
+    h.palm.copy(p[0]).add(p[11]).multiplyScalar(0.5);
+    h.n.crossVectors(v.copy(p[6]).sub(p[0]), w.copy(p[21]).sub(p[0])).normalize().multiplyScalar(h.k ? 1 : -1);
+    const reach = (p[9].distanceTo(p[0]) + p[14].distanceTo(p[0]) + p[19].distanceTo(p[0]) + p[24].distanceTo(p[0])) / 4 / size;
+    h.fist = reach < (h.fist ? 1.45 : 1.3); // klein verschil, zo flikkert het niet
+  }
+  hands.forEach((h, k) => h.p.forEach((p, i) => joints.setMatrixAt(k * 25 + i, m4.compose(p, q0, sc.setScalar(h.seen ? (TIPS.includes(i) ? 1.4 : 1) : 0)))));
+  joints.instanceMatrix.needsUpdate = true;
+}
+
+/* ---------- Meteoren ---------- */
+const meteors = Array.from({ length: 4 }, () => {
+  const o = new THREE.Mesh(new THREE.DodecahedronGeometry(0.07), new THREE.MeshLambertMaterial({ color: 0xff5522, emissive: 0x882200 }));
+  o.visible = false; scene.add(o); return Object.assign(o, { dir: V() });
+});
+let saved = 0, missed = 0, nextMeteor = 0;
+function updateMeteors(dt, shields) {
+  if (shields.length || meteors.some(m => m.visible)) nextMeteor -= dt; // wacht tot je er klaar voor bent
+  const speed = Math.min(2, 0.9 + saved * 0.04);
+  if (nextMeteor <= 0) {
+    const m = meteors.find(o => !o.visible); nextMeteor = Math.max(1.1, 2.6 - saved * 0.06);
+    if (m) {
+      const a = rnd(-0.55, 0.55); m.visible = true;
+      m.position.set(Math.sin(a) * 4, headY + rnd(-0.2, 0.7), -Math.cos(a) * 4);
+      m.dir.set(head.x + rnd(-0.3, 0.3), headY - rnd(0.15, 0.4), head.z).sub(m.position).normalize();
+    }
+  }
+  for (const m of meteors) {
+    if (!m.visible) continue;
+    m.position.addScaledVector(m.dir, speed * dt); m.rotation.x += dt * 3; m.rotation.y += dt * 2;
+    const hit = shields.some(h => { v.copy(m.position).sub(h.c); const d = v.dot(h.n); return Math.abs(d) < 0.11 && v.lengthSq() - d * d < 0.1; });
+    if (hit) { m.visible = false; saved++; blast(m.position, 1.2); beep(660 + Math.min(saved, 20) * 20); }
+    // verdwijnt ruim voor je gezicht
+    else if (Math.hypot(m.position.x - head.x, m.position.z - head.z) < 0.45 || m.position.z > head.z) { m.visible = false; missed++; beep(130, 0.3); }
+  }
+}
+
+/* ---------- Brug ---------- */
+const pads = [-1, 1].map(() => {
+  const o = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.05, 0.03, 6), new THREE.MeshLambertMaterial({ color: 0x33ff99, emissive: 0x116633 }));
+  scene.add(o); return o;
+});
+const walker = new THREE.Group(); scene.add(walker);
+const part = (geo, color, x, y, z = 0) => { const o = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color })); o.position.set(x, y, z); walker.add(o); return o; };
+part(new THREE.BoxGeometry(0.04, 0.045, 0.03), 0xffffff, 0, 0.05); part(new THREE.BoxGeometry(0.035, 0.03, 0.03), 0xffb020, 0, 0.092);
+part(new THREE.SphereGeometry(0.005), 0x001122, 0.018, 0.095, 0.01); part(new THREE.SphereGeometry(0.005), 0x001122, 0.018, 0.095, -0.01);
+const legs = [-1, 1].map(s => part(new THREE.BoxGeometry(0.012, 0.03, 0.01), 0x8899aa, 0, 0.015, s * 0.01));
+let step = 0, crossed = 0, falling = 0, solid = 0, fails = 0;
+const ends = [V(), V()], PAD_TOP = 0.015;
+function newBridge() {
+  const gap = Math.min(0.5, 0.28 + crossed * 0.04), tilt = Math.min(0.14, crossed * 0.03);
+  pads.forEach((p, i) => p.position.set((i ? 1 : -1) * gap, headY - 0.22 + rnd(-tilt, tilt), -0.55));
+  step = 0; falling = 0; solid = 0;
+}
+function updateBridge(dt, time) {
+  const both = hands[0].seen && hands[1].seen;
+  // Je linkerhand draagt links, je rechterhand rechts, ook als je ze kruist
+  const [l, r] = hands[0].palm.x <= hands[1].palm.x ? hands : [hands[1], hands[0]];
+  const near = both && !l.fist && !r.fist && l.palm.distanceTo(pads[0].position) < 0.2 && r.palm.distanceTo(pads[1].position) < 0.2;
+  if (near) pads.forEach((p, i) => ends[i].copy(p.position));       // klikt vast aan de platforms
+  else if (both) { ends[0].copy(l.palm); ends[1].copy(r.palm); }
+  solid = THREE.MathUtils.clamp(solid + (near ? dt / 0.8 : -dt / 0.5), 0, 1);
+  side.copy(ends[1]).sub(ends[0]);
+  for (let i = 0; i < N; i++) {
+    if (!both) { goal[i].copy(BALL[i]).multiplyScalar(0.12).add(v.set(0, headY - 0.05, -0.8)); continue; }
+    const lane = i % 5, t = (Math.floor(i / 5) + 0.5) / Math.ceil(N / 5), rail = lane === 0 || lane === 4;
+    goal[i].copy(ends[0]).addScaledVector(side, t);
+    goal[i].z += (lane - 2) * 0.018; goal[i].y += rail ? 0.03 + 0.012 * Math.sin(t * 40) : 0;
+  }
+  pads.forEach(p => p.material.emissive.setHex(near ? 0x33cc77 : 0x116633));
+  if (falling) {
+    falling += dt; walker.position.y -= falling * 2.5 * dt; walker.rotation.z -= dt * 5;
+    if (falling > 0.9) { step = 0; falling = 0; solid = 0; }
+    return near;
+  }
+  const from = pads[0].position, to = pads[1].position, walking = step > 0 || solid === 1;
+  if (walking) step = Math.min(1, step + dt / 5);
+  if (step > 0.12 && step < 0.88 && solid < 0.4) { falling = 0.01; fails++; beep(110, 0.5); }
+  walker.position.lerpVectors(from, to, step); walker.position.y += PAD_TOP + (walking ? Math.abs(Math.sin(time * 9)) * 0.006 : 0);
+  walker.rotation.z = 0; legs.forEach((o, i) => o.rotation.z = walking ? Math.sin(time * 9 + i * Math.PI) * 0.6 : 0);
+  if (step >= 1) { crossed++; beep(880, 0.3); newBridge(); }
+  return near;
+}
+
+/* ---------- Spelverloop ---------- */
+let mode = 0, figure = 0, headY = 1.6, anchored = 0, textClock = 0, fps = 72, spin = 0;
+const head = V(), center = V(0, 1.3, -0.9), target = V();
+let size = 0.25;
+function setMode(i) {
+  if (i === 2 && mode === 2) figure = (figure + 1) % FIGURES.length;
+  mode = i; saved = missed = crossed = fails = 0; nextMeteor = 1.5; meteors.forEach(m => m.visible = false); newBridge(); beep(520 + i * 110);
+}
+function layout() {
+  panel.position.set(0, headY + 0.3, -1.7);
+  buttons.forEach((b, i) => { const a = (i - (buttons.length - 1) / 2) * 0.36; b.mesh.position.set(Math.sin(a) * 0.5, headY - 0.55, -Math.cos(a) * 0.5); b.mesh.rotation.set(-0.8, -a, 0, 'YXZ'); });
+  newBridge();
+}
+
+function update(dt, time) {
+  const seen = hands.filter(h => h.seen), open = seen.filter(h => !h.fist);
+  buttons.forEach((b, i) => {
+    const touch = hands.some(h => h.seen && h.p[9].distanceTo(b.mesh.position) < 0.05);
+    if (!touch) { b.hold = 0; b.wait = false; }
+    else if (!b.wait && (b.hold += dt) > 0.12) { b.wait = true; setMode(i); }
+    const on = mode === i; b.mesh.say([b.label], touch ? '#ffffff' : on ? '#1fd6ee' : '#0d3b52', touch || on ? '#021018' : '#fff');
+  });
+  pads.forEach(p => p.visible = mode === 3); walker.visible = mode === 3;
+  let a, b;
+
+  if (mode === 0) {
+    for (let i = 0; i < N; i++) {
+      const h = seen.length ? seen[i % seen.length] : null;
+      goal[i].copy(BALL[i]).multiplyScalar(h ? (h.fist ? 0.07 : 0.12 + rand[i] * 0.14) : 0.35);
+      if (h) goal[i].add(h.palm).addScaledVector(h.n, h.fist ? 0 : 0.16); else goal[i].add(v.set(0, headY - 0.1, -1.1));
+    }
+    a = 'De zwerm volgt je handen'; b = 'Vuist = klein, open hand = wolk';
+  }
+  if (mode === 1) {
+    const shields = open.map(h => ({ c: h.palm.clone().addScaledVector(h.n, 0.12), n: h.n }));
+    for (let i = 0; i < N; i++) {
+      if (!seen.length) { goal[i].copy(BALL[i]).multiplyScalar(0.2).add(v.set(0, headY - 0.1, -0.9)); continue; }
+      const h = seen[i % seen.length];
+      if (h.fist) { goal[i].copy(BALL[i]).multiplyScalar(0.07).add(h.palm); continue; }
+      q.setFromUnitVectors(FWD, h.n);
+      goal[i].copy(DISC[i]).multiplyScalar(0.3).applyQuaternion(q).add(h.palm).addScaledVector(h.n, 0.12);
+    }
+    updateMeteors(dt, shields);
+    a = `Gestopt: ${saved}   Gemist: ${missed}`; b = open.length ? 'Hou je hand tussen jou en de meteoor' : 'Doe je hand open voor een schild';
+  }
+  if (mode === 2) {
+    spin += dt * 0.5; let want = 0.25, yaw = spin;
+    if (seen.length === 2) {
+      target.copy(seen[0].palm).add(seen[1].palm).multiplyScalar(0.5); want = THREE.MathUtils.clamp(seen[0].palm.distanceTo(seen[1].palm) * 0.5, 0.1, 0.6);
+      v.copy(hands[1].palm).sub(hands[0].palm); yaw = -Math.atan2(v.z, v.x); target.z -= 0.25 + want * 0.4;
+    } else if (seen.length) { target.copy(seen[0].palm); target.y += 0.2; target.z -= 0.35; }
+    else target.set(0, headY - 0.1, -1.1);
+    const f = 1 - Math.exp(-6 * dt); center.lerp(target, f); size += (want - size) * f;
+    const loose = seen.some(h => h.fist); q.setFromAxisAngle(UP, yaw);
+    for (let i = 0; i < N; i++) loose ? goal[i].copy(BALL[i]).multiplyScalar(0.5 + rand[i] * 0.7).add(center)
+      : goal[i].copy(FIGURES[figure].pts[i]).multiplyScalar(size).applyQuaternion(q).add(center);
+    a = 'Figuur: ' + FIGURES[figure].name; b = 'Tik weer op FIGUUR voor de volgende';
+  }
+  if (mode === 3) {
+    const near = updateBridge(dt, time);
+    a = `Overgestoken: ${crossed}   Gevallen: ${fails}`;
+    b = falling ? 'Oeps! Nog een keer' : near ? 'Hou vast, het robotje loopt!' : 'Hou je open handen bij de groene platforms';
+  }
+  moveBots(dt, time);
+  if (!seen.length) b = controllers ? 'Leg je controllers neer' : 'Hou je handen voor je bril';
+
+  textClock -= dt; if (textClock > 0) return; textClock = 0.2;
+  panel.say([a, b, `${N} robotjes, ${Math.round(fps)} beelden per seconde`], '#071a28');
+}
+
+renderer.xr.addEventListener('sessionstart', () => { audio ??= new AudioContext(); audio.resume(); anchored = 0; renderer.domElement.style.display = 'block'; });
+renderer.xr.addEventListener('sessionend', () => { renderer.xr.setReferenceSpace(null); renderer.domElement.style.display = 'none'; });
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop((time, frame) => {
+  const raw = clock.getDelta(), dt = Math.min(raw, 0.04);
+  if (!frame) return;
+  if (raw > 0) fps += (1 / raw - fps) * 0.03;
+  if (anchored < 20) { // zet alles recht voor je, waar je ook staat en hoe lang je ook bent
+    const base = renderer.xr.getReferenceSpace(), pose = frame.getViewerPose(base);
+    if (pose && ++anchored === 20) {
+      const p = pose.transform.position, o = pose.transform.orientation;
+      v.copy(FWD).negate().applyQuaternion(q.set(o.x, o.y, o.z, o.w)); q.setFromAxisAngle(UP, Math.atan2(-v.x, -v.z));
+      renderer.xr.setReferenceSpace(base.getOffsetReferenceSpace(new XRRigidTransform({ x: p.x, y: 0, z: p.z }, { x: q.x, y: q.y, z: q.z, w: q.w })));
+      headY = THREE.MathUtils.clamp(p.y, 0.9, 2.1); layout(); setMode(0);
+    }
+    renderer.render(scene, camera); return;
+  }
+  const pose = frame.getViewerPose(renderer.xr.getReferenceSpace()); if (pose) head.copy(pose.transform.position);
+  readHands(frame); update(dt, time / 1000); renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
